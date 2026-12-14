@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
 
 from PySide6.QtCore import QObject, QThread, Signal
 
@@ -22,9 +23,9 @@ class ConversionWorker(QObject):
 
     job_started = Signal(int, str)          # id, encoder
     job_progress = Signal(int, float, str)  # id, fraction 0..1, speed
-    job_done = Signal(int, int, str, str)   # id, out_size, out_path, note
+    job_done = Signal(int, object, str, str)   # id, out_size, out_path, note
     job_failed = Signal(int, str)           # id, error
-    queue_finished = Signal(int, int, int, bool)  # done, failed, saved_bytes, cancelled
+    queue_finished = Signal(int, int, object, bool)  # done, failed, saved_bytes, cancelled
 
     def __init__(self, backend: Backend, jobs: list, settings: dict):
         super().__init__()
@@ -50,7 +51,13 @@ class ConversionWorker(QObject):
         done = failed = 0
         saved = 0
         cancelled = False
-        os.makedirs(self.settings["output_dir"], exist_ok=True)
+        try:
+            os.makedirs(self.settings["output_dir"], exist_ok=True)
+        except OSError as exc:
+            for job in self.jobs:
+                self.job_failed.emit(job["id"], f"Output folder unavailable: {exc}")
+            self.queue_finished.emit(0, len(self.jobs), 0, False)
+            return
 
         for job in self.jobs:
             if self._cancel:
@@ -86,19 +93,26 @@ class ConversionWorker(QObject):
 
         def attempt(enc):
             out_ext = b.output_ext(job["path"], self.settings)
-            out_path = unique_output_path(self.settings["output_dir"], base, out_ext)
+            folder = self.settings["output_dir"]
             self.job_started.emit(job["id"], enc)
-            if blur_on:
-                code = self._run_blur(job, enc, out_path)
-            else:
-                args, _ = b.build_args(job["path"], job["info"], self.settings, enc)
-                code = self._run_ffmpeg(args, out_path, job["info"]["duration"], job["id"])
-            if code != 0 and os.path.exists(out_path):
-                try:
-                    os.remove(out_path)
-                except OSError:
-                    pass
-            return code, out_path
+            with tempfile.TemporaryDirectory(dir=folder, prefix=".evc-") as stage:
+                temp = os.path.join(stage, "video" + out_ext)
+                if blur_on:
+                    code = self._run_blur(job, enc, temp)
+                else:
+                    args, _ = b.build_args(job["path"], job["info"], self.settings, enc)
+                    code = self._run_ffmpeg(args, temp, job["info"]["duration"], job["id"])
+                if self._cancel:
+                    raise _Cancelled()
+                if code or not os.path.isfile(temp) or not os.path.getsize(temp):
+                    return code or 1, ""
+                # Check the video stream before exposing a completed file.
+                b.probe(temp)
+                if self._cancel:
+                    raise _Cancelled()
+                target = unique_output_path(folder, base, out_ext)
+                os.rename(temp, target)  # Windows refuses existing destinations
+                return 0, target
 
         code, out_path = attempt(encoder)
 
@@ -140,9 +154,12 @@ class ConversionWorker(QObject):
             full, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1, creationflags=CREATE_NO_WINDOW,
         )
+        if self._cancel:
+            self._proc.kill()
         speed = ""
         for line in self._proc.stdout:
             if self._cancel:
+                self._proc.kill()
                 break
             line = line.strip()
             if "=" not in line:
@@ -178,9 +195,9 @@ class ConversionController(QObject):
 
     job_started = Signal(int, str)
     job_progress = Signal(int, float, str)
-    job_done = Signal(int, int, str, str)
+    job_done = Signal(int, object, str, str)
     job_failed = Signal(int, str)
-    finished = Signal(int, int, int, bool)
+    finished = Signal(int, int, object, bool)
 
     def __init__(self, backend: Backend):
         super().__init__()

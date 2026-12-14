@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt, QObject, QThread, QRunnable, QThreadPool, Signal,
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QWidget, QMainWindow, QLabel, QPushButton, QCheckBox, QLineEdit,
-    QFrame, QScrollArea, QFileDialog, QButtonGroup, QProgressBar,
+    QMessageBox, QFrame, QScrollArea, QFileDialog, QButtonGroup, QProgressBar,
     QHBoxLayout, QVBoxLayout, QGridLayout, QSizePolicy,
 )
 
@@ -407,12 +407,15 @@ class MainWindow(QMainWindow):
         hl.addWidget(self.list_count)
         hl.addStretch(1)
         for text, cb in (("+ Videos", self.pick_files), ("+ Folder", self.pick_folder),
-                         ("Clear all", self.clear_files)):
+                         ("Retry failed", self.retry_failed), ("Clear all", self.clear_files)):
             b = QPushButton(text)
             b.setObjectName("small")
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(cb)
             hl.addWidget(b)
+            if text == "Retry failed":
+                self.retry_btn = b
+                b.setVisible(False)
             if text == "Clear all":
                 self.clear_btn = b
         self.list_header.hide()
@@ -613,7 +616,15 @@ class MainWindow(QMainWindow):
         self.summary_text.setWordWrap(True)
         sm.addWidget(self.summary_big)
         sm.addWidget(self.summary_text)
-        sm.addWidget(self.summary_open, 0, Qt.AlignHCenter)
+        actions = QHBoxLayout()
+        self.report_btn = QPushButton("Save report…")
+        self.report_btn.setObjectName("small")
+        self.report_btn.clicked.connect(self._save_report)
+        actions.addStretch()
+        actions.addWidget(self.summary_open)
+        actions.addWidget(self.report_btn)
+        actions.addStretch()
+        sm.addLayout(actions)
         self.summary.hide()
         foot.addWidget(self.summary)
 
@@ -815,6 +826,7 @@ class MainWindow(QMainWindow):
         self._update_convert_enabled()
 
     def _update_convert_enabled(self):
+        self.retry_btn.setVisible(not self.running and any(f["status"] == "error" and f["info"] for f in self.files.values()))
         ready = any(f["status"] in ("ready", "error") for f in self.files.values())
         ok = (self.backend.ready and bool(self.backend.encoders)
               and ready and not self.running)
@@ -848,17 +860,32 @@ class MainWindow(QMainWindow):
         self.controller.job_failed.connect(self.on_job_failed)
         self.controller.finished.connect(self.on_queue_finished)
 
-    def start_queue(self):
+    def _save_report(self):
+        from PySide6.QtCore import QSaveFile, QIODevice
+        path, _ = QFileDialog.getSaveFileName(self, "Save last batch", "conversion-report.json", "JSON (*.json)")
+        if not path:
+            return
+        data = json.dumps(self._report, ensure_ascii=False, indent=2).encode("utf-8")
+        file = QSaveFile(path)
+        if not file.open(QIODevice.WriteOnly) or file.write(data) != len(data) or not file.commit():
+            QMessageBox.warning(self, "Could not save report", file.errorString())
+
+    def retry_failed(self):
+        self.start_queue(failed_only=True)
+
+    def start_queue(self, checked=False, *, failed_only=False):
         if self.running:
             return
         jobs = [{"id": fid, "path": f["path"], "info": f["info"]}
                 for fid, f in self.files.items()
-                if f["status"] in ("ready", "error") and f["info"]]
+                if f["status"] in (("error",) if failed_only else ("ready", "error")) and f["info"]]
         if not jobs:
             return
         self.summary.hide()
         self._set_running(True)
         settings = {**self.settings, "output_dir": self.output_dir}
+        self._report = {j["id"]: dict(source=os.path.basename(j["path"]), input_bytes=j["info"].get("size"),
+                                      status="not started") for j in jobs}
         self._total_jobs = len(jobs)
         self._done_jobs = 0
         self._current = None
@@ -879,6 +906,7 @@ class MainWindow(QMainWindow):
             b.setEnabled(not on and (blur_ok or value == "off"))
         for chk in (self.denoise_audio_check, self.denoise_video_check, self.normalize_check):
             chk.setEnabled(not on)
+
         self.clear_btn.setEnabled(not on)
         if not self.gpu_check.property("perma"):
             self.gpu_check.setEnabled(not on and self.backend.gpu_vendor() is not None)
@@ -893,6 +921,7 @@ class MainWindow(QMainWindow):
     def on_job_started(self, fid, encoder):
         f = self.files.get(fid)
         if f:
+            self._report[fid].update(status="processing", encoder=encoder)
             f["status"] = "converting"
             f["encoder"] = encoder
             f["card"].set_converting(0, "", encoder)
@@ -906,10 +935,11 @@ class MainWindow(QMainWindow):
             f["card"].set_converting(frac, speed, f.get("encoder", ""))
             self._update_overall(frac)
 
-    @Slot(int, int, str, str)
+    @Slot(int, object, str, str)
     def on_job_done(self, fid, out_size, out_path, note):
         f = self.files.get(fid)
         if f:
+            self._report[fid].update(status="done", output=os.path.basename(out_path), output_bytes=out_size, note=note)
             f["status"] = "done"
             f["card"].set_done(f["info"]["size"], out_size, out_path)
         self._done_jobs += 1
@@ -920,6 +950,7 @@ class MainWindow(QMainWindow):
         f = self.files.get(fid)
         if f:
             f["status"] = "error"
+            self._report[fid].update(status="failed", error=err)
             f["card"].set_error(err)
         self._done_jobs += 1
         self._update_overall(0)
@@ -932,8 +963,14 @@ class MainWindow(QMainWindow):
         self.overall_bar.setValue(int(frac * 1000))
         self.overall_text.setText(f"{self._done_jobs} of {total} done")
 
-    @Slot(int, int, int, bool)
+    @Slot(int, int, object, bool)
     def on_queue_finished(self, done, failed, saved, cancelled):
+        if cancelled:
+            for fid, f in self.files.items():
+                if f["status"] == "converting":
+                    self._report[fid].update(status="cancelled")
+                    f["status"] = "error"
+                    f["card"].set_error("Cancelled. Retry when ready.")
         self._set_running(False)
         if cancelled:
             self.summary_big.setText("Cancelled")
