@@ -18,7 +18,7 @@ Built with **Python + PySide6 (Qt)**, packaged into a standalone `.exe` with **P
 
 Windows installer SHA-256: `9882a6d1a86e473c8c34bad243680087f8735aae8c27962694381fb9164761c6`
 
-Run the installer and you're done — FFmpeg and the AI models are bundled in, nothing else to install. No admin rights required. Also available on the [Releases page](https://github.com/studyeasy/Easy-Video-Convertor/releases).
+Run the installer and you're done — FFmpeg and the AI models are bundled in, nothing else to install. No admin rights required. Also available on the [Releases page](https://github.com/chaandsheikh/Easy-Video-Convertor/releases).
 
 The rest of this page is for people who want to build the app from source — most users just need the download above.
 
