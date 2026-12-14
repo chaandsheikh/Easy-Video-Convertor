@@ -2,7 +2,7 @@
 
 All notable changes to Easy Video Converter are documented here.
 
-## Unreleased
+## [1.2.0] - 2026-12-14
 
 - Preview ten seconds of the first pending video without removing it from the batch. Preview requires background blur to be off.
 - Skip duplicate inputs, retry failed conversions and export a JSON batch report with output sizes, encoders and job outcomes.
