@@ -2,6 +2,13 @@
 
 All notable changes to Easy Video Converter are documented here.
 
+## Unreleased
+
+- Preview ten seconds of the first pending video without removing it from the batch. Preview requires background blur to be off.
+- Skip duplicate inputs, retry failed conversions and export a JSON batch report with output sizes, encoders and job outcomes.
+- Stage encodes before publishing them, check the video stream and flag unexpectedly short outputs. Clean up cancelled encodes.
+- Handle large file sizes in Qt signals and report inaccessible output folders.
+
 ## 1.1.0 — 2026-07-17
 
 ### Added
