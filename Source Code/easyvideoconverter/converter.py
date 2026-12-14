@@ -65,7 +65,8 @@ class ConversionWorker(QObject):
                 break
             try:
                 out_size, out_path, note = self._convert_one(job)
-                saved += max(0, job["info"]["size"] - out_size)
+                if not self.settings.get("sample_seconds"):
+                    saved += max(0, job["info"]["size"] - out_size)
                 done += 1
                 self.job_done.emit(job["id"], out_size, out_path, note or "")
             except _Cancelled:
@@ -87,6 +88,9 @@ class ConversionWorker(QObject):
             raise RuntimeError("No suitable encoder available")
 
         base = os.path.splitext(os.path.basename(job["path"]))[0]
+        sample = self.settings.get("sample_seconds", 0)
+        if sample:
+            base += " - preview"
         note = ""
 
         blur_on = self.settings.get("blur", "off") != "off"
@@ -101,13 +105,23 @@ class ConversionWorker(QObject):
                     code = self._run_blur(job, enc, temp)
                 else:
                     args, _ = b.build_args(job["path"], job["info"], self.settings, enc)
-                    code = self._run_ffmpeg(args, temp, job["info"]["duration"], job["id"])
+                    duration = job["info"]["duration"]
+                    if sample:
+                        args = [*args, "-t", str(sample)]
+                        duration = min(duration or sample, sample)
+                    code = self._run_ffmpeg(args, temp, duration, job["id"])
                 if self._cancel:
                     raise _Cancelled()
                 if code or not os.path.isfile(temp) or not os.path.getsize(temp):
                     return code or 1, ""
                 # Check the video stream before exposing a completed file.
-                b.probe(temp)
+                check = b.probe(temp)
+                if not check.get("width") or not check.get("height"):
+                    raise RuntimeError("The output has no usable video stream.")
+                if not sample and job["info"].get("duration") and check.get("duration"):
+                    expected = job["info"]["duration"]
+                    if expected - check["duration"] > max(3, expected * 0.05):
+                        raise RuntimeError("Output ended early. Check the source or try another encoder.")
                 if self._cancel:
                     raise _Cancelled()
                 target = unique_output_path(folder, base, out_ext)

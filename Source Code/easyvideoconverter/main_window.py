@@ -330,7 +330,7 @@ class MainWindow(QMainWindow):
         left.setSpacing(1)
         title = QLabel(APP_NAME)
         title.setObjectName("title")
-        tag = QLabel("Shrink videos with modern codecs — nothing else changed")
+        tag = QLabel("Batch encoding  /  Video and audio processing")
         tag.setObjectName("tagline")
         credit = QLabel(
             f'Created by <a href="{AUTHOR_URL}">{AUTHOR_NAME}</a>')
@@ -573,7 +573,15 @@ class MainWindow(QMainWindow):
         self.convert_btn.setCursor(Qt.PointingHandCursor)
         self.convert_btn.setEnabled(False)
         self.convert_btn.clicked.connect(self.start_queue)
-        foot.addWidget(self.convert_btn)
+        self.sample_btn = QPushButton("10s preview")
+        self.sample_btn.setObjectName("small")
+        self.sample_btn.setEnabled(False)
+        self.sample_btn.clicked.connect(lambda: self.start_queue(sample=True))
+        controls = QHBoxLayout()
+        controls.addWidget(self.sample_btn)
+        controls.addWidget(self.convert_btn, 1)
+        foot.addLayout(controls)
+        self._sample = False
 
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("danger")
@@ -645,6 +653,8 @@ class MainWindow(QMainWindow):
     # -- settings ----------------------------------------------------------
     def _set(self, key, value):
         self.settings[key] = value
+        if key == "blur":
+            self._update_convert_enabled()
         self._persist()
 
     def _on_codec(self, value):
@@ -754,7 +764,11 @@ class MainWindow(QMainWindow):
                 candidates.append(p)
 
         existing = {f["path"].lower() for f in self.files.values()}
-        fresh = [p for p in candidates if p.lower() not in existing]
+        fresh = []
+        for path in candidates:
+            if path.lower() not in existing:
+                existing.add(path.lower())
+                fresh.append(path)
 
         for path in fresh:
             fid = self._next_id
@@ -831,6 +845,10 @@ class MainWindow(QMainWindow):
         ok = (self.backend.ready and bool(self.backend.encoders)
               and ready and not self.running)
         self.convert_btn.setEnabled(ok)
+        blur = self.settings.get("blur", "off") != "off"
+        self.sample_btn.setEnabled(ok and not blur)
+        self.sample_btn.setToolTip("Turn off background blur to preview." if blur else
+                                   "Export the first 10 seconds of the first pending video. The full queue stays ready.")
 
     # -- dialogs -----------------------------------------------------------
     def pick_files(self):
@@ -873,7 +891,7 @@ class MainWindow(QMainWindow):
     def retry_failed(self):
         self.start_queue(failed_only=True)
 
-    def start_queue(self, checked=False, *, failed_only=False):
+    def start_queue(self, checked=False, *, failed_only=False, sample=False):
         if self.running:
             return
         jobs = [{"id": fid, "path": f["path"], "info": f["info"]}
@@ -881,9 +899,18 @@ class MainWindow(QMainWindow):
                 if f["status"] in (("error",) if failed_only else ("ready", "error")) and f["info"]]
         if not jobs:
             return
+        self._sample = sample
+        if sample:
+            if self.settings.get("blur", "off") != "off":
+                return
+            jobs = jobs[:1]
+            self._before_sample = self.files[jobs[0]["id"]]["status"]
+            self._sample_path = ""
         self.summary.hide()
         self._set_running(True)
         settings = {**self.settings, "output_dir": self.output_dir}
+        if sample:
+            settings["sample_seconds"] = 10
         self._report = {j["id"]: dict(source=os.path.basename(j["path"]), input_bytes=j["info"].get("size"),
                                       status="not started") for j in jobs}
         self._total_jobs = len(jobs)
@@ -893,6 +920,7 @@ class MainWindow(QMainWindow):
 
     def _set_running(self, on):
         self.running = on
+        self.sample_btn.setVisible(not on)
         self.cancel_btn.setVisible(on)
         self.convert_btn.setVisible(not on)
         self.overall.setVisible(on)
@@ -940,8 +968,12 @@ class MainWindow(QMainWindow):
         f = self.files.get(fid)
         if f:
             self._report[fid].update(status="done", output=os.path.basename(out_path), output_bytes=out_size, note=note)
-            f["status"] = "done"
-            f["card"].set_done(f["info"]["size"], out_size, out_path)
+            if self._sample:
+                self._sample_path = out_path
+                self._report[fid]["status"] = "preview"
+            else:
+                f["status"] = "done"
+                f["card"].set_done(f["info"]["size"], out_size, out_path)
         self._done_jobs += 1
         self._update_overall(0)
 
@@ -971,6 +1003,24 @@ class MainWindow(QMainWindow):
                     self._report[fid].update(status="cancelled")
                     f["status"] = "error"
                     f["card"].set_error("Cancelled. Retry when ready.")
+        if self._sample:
+            fid = next(iter(self._report))
+            f = self.files.get(fid)
+            if f:
+                f["status"] = self._before_sample
+                f["card"].bar.hide()
+                f["card"].error.hide()
+                f["card"].set_probed(f["info"])
+                if self._before_sample == "error":
+                    f["card"].set_error("Full conversion pending retry")
+            self._sample = False
+            self._set_running(False)
+            self.summary_big.setText("Preview ready" if done else "Preview cancelled" if cancelled else "Preview failed")
+            self.summary_text.setText(os.path.basename(self._sample_path) if done else
+                                      self._report[fid].get("error", "Queue unchanged."))
+            self.summary_open.setVisible(bool(done))
+            self.summary.show()
+            return
         self._set_running(False)
         if cancelled:
             self.summary_big.setText("Cancelled")
